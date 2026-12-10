@@ -42,6 +42,7 @@
 
 #include <inttypes.h>
 
+#include <cstring>
 #include <utility>
 
 #include <android/data_space.h>
@@ -2501,6 +2502,56 @@ status_t Camera3Device::configureStreamsLocked(int operatingMode,
         return BAD_VALUE;
     }
 
+    // Stream ids have to restart at every configure for this HAL.
+    //
+    // mNextStreamId is a Camera3Device member that only ever grows: a camera device that is
+    // reconfigured several times (any real app does this - AGC reconfigures on every mode
+    // switch, and even a plain app reconfigures when the JPEG buffer size gets adjusted) ends
+    // up handing the HAL ids like 21/22 for what were 0/1 on the first pass. The Samsung
+    // 7885 HAL keeps framework streams and its *own* internal streams in one map keyed by
+    // that id, and it reserves small ids for itself: ExynosCameraStreamManager::m_insert
+    // (libexynoscamera3.so, disassembled 2026-11-02) does
+    //     while (key already present) { id += HAL_STREAM_ID_MAX /* 19 */; log WARN }
+    // so a framework stream that lands on one of the HAL's private ids silently gets remapped
+    // while the request/result bookkeeping keeps the original number. Measured on a camprobe
+    // still capture where the BLOB stream was id 3:
+    //     INFO(m_insert[638])  "inserted stream and id is (3)" / "(4)"
+    //     WARN(m_insert[634])  "insert id is re-define id + HAL_STREAM_ID_MAX = (22)"
+    //     INFO(m_insert[638])  "inserted stream and id is (22)"
+    //     ERR(getOutputPortId[62]) "NOT YUV Stream ID 22"
+    //     ERR(m_getStreamBufferStatus[1557]) "streamId(3) is mismatched"
+    //     m_sendNotifyError "[R1 F6 S22] BUFFER ERROR"
+    // and the app never receives the JPEG even though SMFC encoded it ("Completed image
+    // compression (97802(thumb 3674) bytes)"). Restarting the counter keeps framework ids in
+    // the low range the HAL expects and off the ids the HAL handed itself. Safe with respect
+    // to aliasing: configureStreams() only runs from STATUS_UNCONFIGURED/STATUS_CONFIGURED
+    // (checked above) after the request thread has been drained, so no request that still
+    // refers to the old ids is in flight.
+    //
+    // persist.vendor.camera.halidbase overrides the base for measurement: an integer restarts
+    // the counter there, "asis" reproduces the upstream monotonic behaviour, unset restarts at 0.
+    char idBaseProp[PROPERTY_VALUE_MAX] = "";
+    property_get("persist.vendor.camera.halidbase", idBaseProp, "");
+    if (strcmp(idBaseProp, "asis") != 0) {
+        int idBase = 0;
+        if (idBaseProp[0] != '\0') {
+            char *end = nullptr;
+            errno = 0;
+            long parsed = strtol(idBaseProp, &end, 10);
+            if ((errno != 0) || (end == idBaseProp) || (parsed < 0) || (parsed > 4096)) {
+                ALOGW("%s: Camera %s: bad halidbase '%s', using 0",
+                        __FUNCTION__, mId.c_str(), idBaseProp);
+            } else {
+                idBase = static_cast<int>(parsed);
+            }
+        }
+        if (mNextStreamId != idBase) {
+            ALOGI("%s: Camera %s: stream id base %d -> %d (HAL_STREAM_ID_MAX is 19 in this HAL)",
+                    __FUNCTION__, mId.c_str(), mNextStreamId, idBase);
+            mNextStreamId = idBase;
+        }
+    }
+
 #ifdef CAMERA_PACKAGE_NAME
     sp<VendorTagDescriptor> vTags;
     sp<VendorTagDescriptorCache> vCache = VendorTagDescriptorCache::getGlobalVendorTagCache();
@@ -2605,6 +2656,19 @@ status_t Camera3Device::configureStreamsLocked(int operatingMode,
 
     mGroupIdPhysicalCameraMap.clear();
     mComposerOutput = false;
+
+    // DERP: pass 1 starts every output stream in client order and keeps the per-stream
+    // bookkeeping (composer output, multi-resolution groups) keyed to that order. The
+    // streams are only appended to the HAL list in pass 2, below.
+    Vector<camera3::camera_stream_t *> startedStreams;
+    startedStreams.setCapacity(mOutputStreams.size());
+    // Parallel to startedStreams: AOSP's own verdict on whether the stream is handed to a
+    // hardware video encoder (Camera3OutputStreamInterface::isVideoStream(), which reads the
+    // endpoint usage). The HAL-facing camera_stream::usage field is NOT filled in by
+    // libcameraservice before configureStreams() - testing it here changed nothing, measured
+    // on device 2026-10-31 - so it is not usable as the predicate.
+    std::vector<bool> isEncoderStream;
+    isEncoderStream.reserve(mOutputStreams.size());
     for (size_t i = 0; i < mOutputStreams.size(); i++) {
 
         // Don't configure bidi streams twice, nor add them twice to the list
@@ -2612,6 +2676,8 @@ status_t Camera3Device::configureStreamsLocked(int operatingMode,
             static_cast<Camera3StreamInterface*>(mInputStream.get())) {
 
             config.num_streams--;
+            startedStreams.add(nullptr);
+            isEncoderStream.push_back(false);
             continue;
         }
 
@@ -2622,29 +2688,8 @@ status_t Camera3Device::configureStreamsLocked(int operatingMode,
             cancelStreamsConfigurationLocked();
             return INVALID_OPERATION;
         }
-        streams.add(outputStream);
-
-        if (outputStream->format == HAL_PIXEL_FORMAT_BLOB) {
-            size_t k = i + ((mInputStream != nullptr) ? 1 : 0); // Input stream if present should
-                                                                // always occupy the initial entry.
-            if ((outputStream->data_space == HAL_DATASPACE_V0_JFIF) ||
-                    (outputStream->data_space ==
-                     static_cast<android_dataspace_t>(
-                         aidl::android::hardware::graphics::common::Dataspace::HEIF_ULTRAHDR)) ||
-                    (outputStream->data_space ==
-                     static_cast<android_dataspace_t>(
-                         aidl::android::hardware::graphics::common::Dataspace::JPEG_R))) {
-                bufferSizes[k] = static_cast<uint32_t>(
-                        getJpegBufferSize(infoPhysical(outputStream->physical_camera_id),
-                                outputStream->width, outputStream->height));
-            } else if (outputStream->data_space ==
-                    static_cast<android_dataspace>(HAL_DATASPACE_JPEG_APP_SEGMENTS)) {
-                bufferSizes[k] = outputStream->width * outputStream->height;
-            } else {
-                ALOGW("%s: Blob dataSpace %d not supported",
-                        __FUNCTION__, outputStream->data_space);
-            }
-        }
+        startedStreams.add(outputStream);
+        isEncoderStream.push_back(mOutputStreams[i]->isVideoStream());
 
         if (mOutputStreams[i]->isMultiResolution()) {
             int32_t streamGroupId = mOutputStreams[i]->getHalStreamGroupId();
@@ -2655,6 +2700,125 @@ status_t Camera3Device::configureStreamsLocked(int operatingMode,
         if (outputStream->usage & GraphicBuffer::USAGE_HW_COMPOSER) {
             mComposerOutput = true;
         }
+    }
+
+    // DERP: pass 2 hands the HAL the stream list ordered encoder-first, then largest output
+    //
+    // Measured on this device (2026-10-31, CAM(0) rear main, HAL pid 4684) with the
+    // VideoCheck harness (hm_mod/videocheck_preview_ab.sh), which varies only the order
+    // of two otherwise identical streams (preview 1280x720 usage 0x900 format 0x22,
+    // encoder 1920x1080 usage 0x10000 format 0x22; the HAL rewrites both to format 0x11d):
+    //   encoder listed first -> HAL pipe init "YUV[0] 1280x720 count 32 / YUV[2] 1920x1080
+    //     count 32", zero HAL errors, 171 capture callbacks, ffprobe: h264 1920x1080
+    //     171 frames in a 12.5 MB mp4.
+    //   preview listed first (AGC's order) -> "YUV[0] 0x0 / YUV[1] 0x0 / YUV[2] 1280x720
+    //     count 32", 8 x ExynosCameraBufferSupplier m_getBufferManager[358]:
+    //     "[P25 T2]Failed to find bufferManager" (T2 = BUFFER_MANAGER_GRALLOC_TYPE),
+    //     per-frame accounting "fmt=0 numOut=0 type=2" and "type=3", 8 capture callbacks,
+    //     and a 197 KB mp4 with no video stream at all.
+    // The same HAL assigned the encoder stream outputPortId 3 in that failing order
+    // (checkYuvSize[1236]: curYuvSize(0x0) newYuvSize(1920x1080 outputPortId(3))) while the
+    // pipe factory only ever configures ports 0..2 (it prints YUV[0], YUV[1], YUV[2]).
+    // A port beyond the configured set has no pipe and no gralloc buffer manager, so the
+    // stream never receives a frame. Ordering the streams that need a big YUV output first
+    // puts them on a configured port, which is what makes AGC Video mode record.
+    //
+    // The same rule holds for a still-capture stream: camprobe 'probe' mode on a fresh boot
+    // (2026-10-31) put preview 1280x720 (streamId 4) on outputPortId(0) and the 2880x2156
+    // JPEG stream (streamId 22) on outputPortId(3); the HAL then printed
+    // "frame=5 fmt=0 numOut=0 type=2"/"type=3" for it, 1023 x ExynosCameraRequestManager
+    // m_get[2010] "m_pop failed, request is not EXIST Request key(N)", preview_frames=133
+    // but jpeg_captured=false. AGC Photo mode shows the identical HAL-side signature, so its
+    // missing JPEG is this port problem too, not an AGC-side one.
+    //
+    // Measured note on the still stream (2026-11-02, after the libhwjpeg V4L2 and exif ABI
+    // fixes made the encoder itself work): ordering is *not* what blocks the still result.
+    // A/B of all three policies below (hm_mod/jpeg_halorder_ab.sh) is identical in every
+    // respect - the encoder completes and the HAL fails the request anyway:
+    //     m_handleJpegFrame  "Jpeg output done, jpeg size(179010)"
+    //     ERR(m_getStreamBufferStatus[1557]) "streamId(3) is mismatched"
+    //     m_sendNotifyError  "[R1 F6 S22] BUFFER ERROR"
+    //     m_callbackOpsNotify "msg frame(1) type(1) errorCode(4)"  (CAMERA3_MSG_ERROR_BUFFER)
+    // That is the stream-id collision described at the top of this function (see
+    // persist.vendor.camera.halidbase), not the order: the BLOB kept its own number in the
+    // request bookkeeping after m_insert remapped it. The order knob still matters for Video
+    // (ports 0..2), so it stays switchable without a reflash via
+    // persist.vendor.camera.halorder:
+    //     largest (default) encoder first, then largest output area  <- what Video needs
+    //     encoder           encoder first, otherwise keep the client's order
+    //     client            hand the client's list over untouched
+    struct StreamOrder {
+        size_t index;
+        bool isEncoder;
+        uint64_t area;
+    };
+    std::vector<StreamOrder> clientOrder, halOrder;
+    clientOrder.reserve(startedStreams.size());
+    for (size_t i = 0; i < startedStreams.size(); i++) {
+        const camera3::camera_stream_t *s = startedStreams[i];
+        if (s == nullptr) {
+            continue;  // Bidi stream already represented by the input stream entry.
+        }
+        clientOrder.push_back({i, isEncoderStream[i],
+                static_cast<uint64_t>(s->width) * s->height});
+    }
+    halOrder = clientOrder;
+    char orderProp[PROPERTY_VALUE_MAX] = "largest";
+    property_get("persist.vendor.camera.halorder", orderProp, "largest");
+    const bool moveEncoders = (strcmp(orderProp, "client") != 0);
+    const bool sortLargeFirst = (strcmp(orderProp, "largest") == 0);
+    std::stable_sort(halOrder.begin(), halOrder.end(),
+            [moveEncoders, sortLargeFirst](const StreamOrder &a, const StreamOrder &b) {
+                if (moveEncoders && (a.isEncoder != b.isEncoder)) return a.isEncoder;
+                if (sortLargeFirst) return a.area > b.area;
+                return false;  // stable sort keeps the client's order
+            });
+    bool reordered = false;
+    for (size_t i = 0; i < halOrder.size(); i++) {
+        if (halOrder[i].index != clientOrder[i].index) {
+            reordered = true;
+            break;
+        }
+    }
+
+    for (const StreamOrder &entry : halOrder) {
+        {
+            camera3::camera_stream_t *outputStream = startedStreams[entry.index];
+
+            size_t k = streams.size(); // position in the list the HAL will be given
+            streams.add(outputStream);
+
+            if (outputStream->format == HAL_PIXEL_FORMAT_BLOB) {
+                if ((outputStream->data_space == HAL_DATASPACE_V0_JFIF) ||
+                        (outputStream->data_space ==
+                         static_cast<android_dataspace_t>(
+                             aidl::android::hardware::graphics::common::Dataspace::HEIF_ULTRAHDR)) ||
+                        (outputStream->data_space ==
+                         static_cast<android_dataspace_t>(
+                             aidl::android::hardware::graphics::common::Dataspace::JPEG_R))) {
+                    bufferSizes[k] = static_cast<uint32_t>(
+                            getJpegBufferSize(infoPhysical(outputStream->physical_camera_id),
+                                    outputStream->width, outputStream->height));
+                } else if (outputStream->data_space ==
+                        static_cast<android_dataspace>(HAL_DATASPACE_JPEG_APP_SEGMENTS)) {
+                    bufferSizes[k] = outputStream->width * outputStream->height;
+                } else {
+                    ALOGW("%s: Blob dataSpace %d not supported",
+                            __FUNCTION__, outputStream->data_space);
+                }
+            }
+        }
+    }
+
+    if (reordered) {
+        std::string orderDump;
+        for (const StreamOrder &entry : halOrder) {
+            const camera3::camera_stream_t *s = startedStreams[entry.index];
+            orderDump += fmt::sprintf(" %ux%u%s", s->width, s->height,
+                    entry.isEncoder ? "(encoder)" : "");
+        }
+        ALOGI("%s: Camera %s: HAL configure order changed (policy=%s):%s",
+                __FUNCTION__, mId.c_str(), orderProp, orderDump.c_str());
     }
 
     config.streams = streams.editArray();

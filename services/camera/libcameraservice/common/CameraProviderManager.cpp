@@ -3237,6 +3237,263 @@ bool CameraProviderManager::ProviderInfo::DeviceInfo3::isAPI1Compatible() const 
     return isBackwardCompatible;
 }
 
+// DERP: optional RAW suppression in the advertised stream set (SM-A30s / exynos7885).
+//
+// AGC 9.2's Photo mode maps this phone to its redfin (Pixel A1) profile and runs HDR+/ZSL,
+// which configures a RAW_SENSOR (HAL format 0x20 - the HAL logs stream formats in hex) still
+// surface at the sensor's full 2880x2156. The shipped libexynoscamera3.so advertises exactly
+// one RAW size (camprobe 'info': id=0 raw_sensor=[2880x2156]; ids 1 and 2 raw=null) but never
+// completes that capture: the encoder object is created and destroyed unfed
+// ("ExynosJpegEncoderForCamera Created: ... ION 131" / "Destroyed: ... ThumIMG -1", with no
+// "Given stream buffer size" at all) and the HAL logs
+// "m_waitShotDone[2318]: wait timeout", so no file reaches storage. The BLOB still path on the
+// same build works (camprobe delivers a 179010-byte 2880x2156 JPEG), so letting the app fall
+// back to it is the fix available without touching the app.
+//
+// persist.vendor.camera.derp.noraw=1 removes every RAW entry from the three stream tables and
+// drops the RAW capability, so an app that probes for RAW sees a camera that has none. Any
+// other value (including the default) changes nothing.
+// Removes every RAW entry from the three stream tables and the RAW capability. Shared by the
+// global noraw diagnostic knob above and by the aux-lens scoping below, so both agree on what
+// "a camera with no RAW" means. Returns the number of stream configuration entries dropped;
+// callers that pass nullptr for the optional counters simply ignore the per-table counts.
+static size_t stripRawEntries(CameraMetadata *characteristics,
+        size_t *minDropped, size_t *stallDropped) {
+    if (characteristics == nullptr) return 0;
+
+    // RAW16 is the id the camera metadata calls RAW_SENSOR (system/core/libsystem/include/
+    // system/graphics-base-v1.0.h:22 - HAL_PIXEL_FORMAT_RAW16 = 32, i.e. the "format 20" the
+    // Exynos HAL logs in hex). RAW10/RAW12/RAW_OPAQUE are covered too so the knob does the
+    // right thing on any HAL that advertises them.
+    auto isRaw = [](int64_t fmt) {
+        return fmt == HAL_PIXEL_FORMAT_RAW16 ||
+               fmt == HAL_PIXEL_FORMAT_RAW10 ||
+               fmt == HAL_PIXEL_FORMAT_RAW12 ||
+               fmt == HAL_PIXEL_FORMAT_RAW_OPAQUE;
+    };
+
+    size_t droppedConfigs = 0, droppedMin = 0, droppedStall = 0;
+
+    std::vector<int32_t> keepConfigs;
+    camera_metadata_entry configs = characteristics->find(
+            ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS);
+    for (size_t i = 0; i + 4 <= configs.count; i += 4) {
+        if (isRaw(configs.data.i32[i])) { ++droppedConfigs; continue; }
+        keepConfigs.insert(keepConfigs.end(),
+                configs.data.i32 + i, configs.data.i32 + i + 4);
+    }
+    if (droppedConfigs > 0 && !keepConfigs.empty()) {
+        characteristics->update(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
+                keepConfigs.data(), keepConfigs.size());
+    }
+
+    std::vector<int64_t> keepMin;
+    camera_metadata_entry minDurations = characteristics->find(
+            ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS);
+    for (size_t i = 0; i + 4 <= minDurations.count; i += 4) {
+        if (isRaw(minDurations.data.i64[i])) { ++droppedMin; continue; }
+        keepMin.insert(keepMin.end(), minDurations.data.i64 + i, minDurations.data.i64 + i + 4);
+    }
+    if (droppedMin > 0 && !keepMin.empty()) {
+        characteristics->update(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
+                keepMin.data(), keepMin.size());
+    }
+
+    std::vector<int64_t> keepStall;
+    camera_metadata_entry stallDurations = characteristics->find(
+            ANDROID_SCALER_AVAILABLE_STALL_DURATIONS);
+    for (size_t i = 0; i + 4 <= stallDurations.count; i += 4) {
+        if (isRaw(stallDurations.data.i64[i])) { ++droppedStall; continue; }
+        keepStall.insert(keepStall.end(),
+                stallDurations.data.i64 + i, stallDurations.data.i64 + i + 4);
+    }
+    if (droppedStall > 0 && !keepStall.empty()) {
+        characteristics->update(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS,
+                keepStall.data(), keepStall.size());
+    }
+
+    std::vector<uint8_t> keepCaps;
+    camera_metadata_entry caps = characteristics->find(ANDROID_REQUEST_AVAILABLE_CAPABILITIES);
+    for (size_t i = 0; i < caps.count; ++i) {
+        if (caps.data.u8[i] == ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW) continue;
+        keepCaps.push_back(caps.data.u8[i]);
+    }
+    if (keepCaps.size() != caps.count && !keepCaps.empty()) {
+        characteristics->update(ANDROID_REQUEST_AVAILABLE_CAPABILITIES,
+                keepCaps.data(), keepCaps.size());
+    }
+
+    if (minDropped != nullptr) *minDropped = droppedMin;
+    if (stallDropped != nullptr) *stallDropped = droppedStall;
+    return droppedConfigs;
+}
+
+static void dropRawAdvertised(CameraMetadata *characteristics) {
+    if (characteristics == nullptr) return;
+
+    char value[PROPERTY_VALUE_MAX] = {0};
+    property_get("persist.vendor.camera.derp.noraw", value, "0");
+    if (value[0] != '1') return;
+
+    size_t minDropped = 0, stallDropped = 0;
+    const size_t dropped = stripRawEntries(characteristics, &minDropped, &stallDropped);
+    if (dropped == 0) return;
+
+    ALOGW("DERP: noraw=1 dropped %zu RAW stream configs (%zu min-frame, %zu stall entries)",
+            dropped, minDropped, stallDropped);
+}
+
+// Stops advertising RAW on the two extra rear lenses that the patched libexynoscamera3.so
+// publishes as public ids 3 (S5K4HA depth, camInfoIndex 9, FIMC-IS master 2) and 4 (GC5035
+// wide-sub, camInfoIndex 11, master 4). Those sensors enumerate, deliver preview and write real
+// JPEGs, but there is no RAW pipeline behind either one in FIMC-IS. AGC
+// (com.samsung.android.ruler) builds every still session around a RAW_SENSOR reader, so the
+// moment such an id advertises RAW the HAL is told to select Bayer for a sensor that cannot
+// supply it and the camera provider dies on a write to an unmapped page:
+//     ExynosCamera::m_selectBayerThreadFunc -> m_selectBayer -> m_handleRAWCaptureBuffer ->
+//     ServiceExynosCameraBufferManager::getBuffer -> ExynosCameraBufferSupplier::getBuffer ->
+//     android::Fence::Fence(int)          signal 11, SEGV_ACCERR (write)
+// (tombstone hm_mod/log_audit/tombstone_aux_1233.txt). Publishing those two lenses as what they
+// actually are - JPEG/YUV only - is what makes them usable instead of fatal.
+//
+// Scoped by numeric public id on purpose: ids 0..2 keep their RAW, because id 0's RAW is the rear
+// still path and id 2's is the front still path AGC's HDR+ session is built around. Runs after
+// addRawAdvertised() so it also removes a size that the advertisement above synthesized.
+// Kill switch persist.vendor.camera.derp.auxnoraw=0 restores the advertise-RAW behaviour, which
+// is to say restores the crash; the default is on.
+static void dropRawForAuxLenses(CameraMetadata *characteristics, const std::string &id) {
+    if (characteristics == nullptr) return;
+
+    char value[PROPERTY_VALUE_MAX] = {0};
+    property_get("persist.vendor.camera.derp.auxnoraw", value, "1");
+    if (value[0] != '1') return;
+
+    char *end = nullptr;
+    const long num = strtol(id.c_str(), &end, 10);
+    if (end == id.c_str() || num < 3) return;  // 0, 1, 2 are the shipped cameras
+
+    size_t minDropped = 0, stallDropped = 0;
+    const size_t dropped = stripRawEntries(characteristics, &minDropped, &stallDropped);
+    if (dropped == 0) return;
+
+    ALOGW("DERP: auxnoraw removed RAW from public id %s (configs %zu, min %zu, stall %zu); "
+          "that aux lens has no RAW pipeline and advertising it SIGSEGVs the provider",
+          id.c_str(), dropped, minDropped, stallDropped);
+}
+
+// Advertises RAW on cameras that have a working RAW path but do not report one: for a camera with
+// no RAW stream configuration at all, synthesize a RAW_SENSOR entry in the three stream tables at
+// the largest output size the camera does advertise, and add the RAW capability.
+//
+// ON BY DEFAULT, with the kill switch persist.vendor.camera.derp.frontraw=0. It is on by default
+// because the requirement it fixes is not cosmetic — AGC's Photo session is built around a RAW
+// reader, and AGC's own enumeration dump says why the front lenses could never take a photo:
+//     CameraId: 0 CameraRawSizes: [2880x2156]
+//     CameraId: 1 CameraRawSizes: <null>
+//     CameraId: 2 CameraRawSizes: <null>
+//     Back  Main Lens Id 0
+//     Front Main Lens Id 2
+// The missing RAW advertisement was rejected by the framework before a session was ever created,
+// so AGC opened the front device (8 ms, no error) and then never issued configureStreams.
+//
+// The HAL can service the request; it just never said so (docs/projects/CAMERA.md §8aa):
+//   - camprobe front still at 4608x3456: RAW16 buffer of 31 850 496 bytes = 4608*3456*2, and the
+//     HAL built [CAM(1)][PIPE_PP_UNI_RAW_REPROCESSING] to deliver it;
+//   - AGC then configured Camera 2 and wrote a 4608x3456 still of its own.
+// Only cameras *without* RAW are touched, so the rear (which already advertises 2880x2156 RAW) is
+// byte-for-byte unaffected; that was re-verified after this shipped.
+static void addRawAdvertised(CameraMetadata *characteristics) {
+    if (characteristics == nullptr) return;
+
+    char value[PROPERTY_VALUE_MAX] = {0};
+    property_get("persist.vendor.camera.derp.frontraw", value, "1");
+    if (value[0] == '0') return;
+
+    camera_metadata_entry configs = characteristics->find(
+            ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS);
+    if (configs.count == 0) return;
+
+    bool haveRaw = false;
+    int32_t bestW = 0, bestH = 0;
+    for (size_t i = 0; i + 4 <= configs.count; i += 4) {
+        const int32_t fmt = configs.data.i32[i];
+        const int32_t w = configs.data.i32[i + 1];
+        const int32_t h = configs.data.i32[i + 2];
+        const bool isInput = configs.data.i32[i + 3] ==
+                ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_INPUT;
+        if (fmt == HAL_PIXEL_FORMAT_RAW16) haveRaw = true;
+        if (isInput || w <= 0 || h <= 0) continue;
+        if (int64_t(w) * int64_t(h) > int64_t(bestW) * int64_t(bestH)) {
+            bestW = w;
+            bestH = h;
+        }
+    }
+    if (haveRaw || bestW <= 0) return;
+
+    // Reuse the pace the HAL already promises for that size instead of inventing one.
+    int64_t minDuration = 0;
+    camera_metadata_entry minFrameDurations = characteristics->find(
+            ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS);
+    for (size_t i = 0; i + 4 <= minFrameDurations.count; i += 4) {
+        const int32_t fmt = int32_t(minFrameDurations.data.i64[i]);
+        if (fmt == HAL_PIXEL_FORMAT_BLOB || fmt == HAL_PIXEL_FORMAT_RAW16) continue;
+        if (int32_t(minFrameDurations.data.i64[i + 1]) == bestW &&
+                int32_t(minFrameDurations.data.i64[i + 2]) == bestH &&
+                minFrameDurations.data.i64[i + 3] > 0) {
+            minDuration = minFrameDurations.data.i64[i + 3];
+            break;
+        }
+    }
+    if (minDuration == 0) minDuration = 33333333;  // 30 fps
+
+    std::vector<int32_t> newConfigs;
+    newConfigs.insert(newConfigs.end(), configs.data.i32, configs.data.i32 + configs.count);
+    newConfigs.insert(newConfigs.end(),
+            {int32_t(HAL_PIXEL_FORMAT_RAW16), bestW, bestH,
+             int32_t(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT)});
+    characteristics->update(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
+            newConfigs.data(), newConfigs.size());
+
+    std::vector<int64_t> newMin;
+    if (minFrameDurations.count > 0) {
+        newMin.insert(newMin.end(), minFrameDurations.data.i64,
+                minFrameDurations.data.i64 + minFrameDurations.count);
+    }
+    newMin.insert(newMin.end(), {int64_t(HAL_PIXEL_FORMAT_RAW16), int64_t(bestW),
+            int64_t(bestH), minDuration});
+    characteristics->update(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
+            newMin.data(), newMin.size());
+
+    camera_metadata_entry stalls = characteristics->find(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS);
+    std::vector<int64_t> newStall;
+    if (stalls.count > 0) {
+        newStall.insert(newStall.end(), stalls.data.i64, stalls.data.i64 + stalls.count);
+    }
+    newStall.insert(newStall.end(), {int64_t(HAL_PIXEL_FORMAT_RAW16), int64_t(bestW),
+            int64_t(bestH), int64_t(0)});
+    characteristics->update(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS,
+            newStall.data(), newStall.size());
+
+    camera_metadata_entry caps = characteristics->find(ANDROID_REQUEST_AVAILABLE_CAPABILITIES);
+    std::vector<uint8_t> newCaps;
+    bool haveRawCap = false;
+    for (size_t i = 0; i < caps.count; ++i) {
+        if (caps.data.u8[i] == ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW) haveRawCap = true;
+        newCaps.push_back(caps.data.u8[i]);
+    }
+    if (!haveRawCap) {
+        newCaps.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW);
+        characteristics->update(ANDROID_REQUEST_AVAILABLE_CAPABILITIES,
+                newCaps.data(), newCaps.size());
+    }
+
+    camera_metadata_entry facing = characteristics->find(ANDROID_LENS_FACING);
+    ALOGW("DERP: frontraw advertised RAW_SENSOR %dx%d (min frame %lld ns) for a camera with no "
+          "RAW, lens_facing=%d",
+          bestW, bestH, static_cast<long long>(minDuration),
+          facing.count > 0 ? int(facing.data.u8[0]) : -1);
+}
+
 status_t CameraProviderManager::ProviderInfo::DeviceInfo3::getCameraCharacteristics(
         bool overrideForPerfClass, CameraMetadata *characteristics,
         const CameraCompatibilityInfo& compatInfo) {
@@ -3247,6 +3504,13 @@ status_t CameraProviderManager::ProviderInfo::DeviceInfo3::getCameraCharacterist
     } else {
         *characteristics = mCameraCharacteristics;
     }
+
+    // Must run after the copy: the out-parameter is empty until the cache is assigned above.
+    dropRawAdvertised(characteristics);
+    addRawAdvertised(characteristics);
+    // Last, so a size synthesized by addRawAdvertised() is also taken away from the aux lenses,
+    // whose public ids are 3 and 4.
+    dropRawForAuxLenses(characteristics, mId);
 
     if (compatInfo.shouldRotateAndCrop() && compatInfo.shouldOverrideSensorOrientation()) {
         const auto &lensFacingEntry = characteristics->find(ANDROID_LENS_FACING);
